@@ -1,0 +1,4 @@
+/target/
+/.tools/
+/monitor/local.json
+/monitor/.credentials-*

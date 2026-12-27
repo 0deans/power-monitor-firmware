@@ -1,0 +1,9 @@
+[alias]
+identify = "run --locked -- identify"
+flash = "run --locked -- flash"
+monitor = "run --locked -- monitor"
+sample = "run --locked -- sample"
+configure = "run --locked -- configure"
+bootstrap = "run --locked -- bootstrap"
+verify = "run --locked -- verify"
+format = "run --locked -- format"
