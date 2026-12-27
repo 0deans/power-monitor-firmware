@@ -22,10 +22,35 @@ const PARTITIONS: [[u32; 3]; 6] = [
     [6, 0x3fd000, 12288],
 ];
 
+// Official esp_init_data_default_v08.bin from ESP8266_NONOS_SDK 8e1386548cdca53f24e4758b5fc8494791ee060b.
+const PHY_INIT_DATA: [u8; 128] = [
+    0x05, 0x08, 0x04, 0x02, 0x05, 0x05, 0x05, 0x02, 0x05, 0x00, 0x04, 0x05, 0x05, 0x04, 0x05, 0x05,
+    0x04, 0xFE, 0xFD, 0xFF, 0xF0, 0xF0, 0xF0, 0xE0, 0xE0, 0xE0, 0xE1, 0x0A, 0xFF, 0xFF, 0xF8, 0x00,
+    0xF8, 0xF8, 0x4E, 0x4A, 0x46, 0x40, 0x3C, 0x38, 0x00, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0x05,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xE1, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x93, 0x43, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 #[no_mangle]
 pub extern "C" fn user_pre_init() {
     // SAFETY: SDK map 4 uses a 4 MiB chip with two 512 KiB slots.
     unsafe {
+        let mut phy = [0u32; 2];
+        let read_phy = sdk::spi_flash_read(0x3fc000, phy.as_mut_ptr(), 8);
+        if read_phy == 0 && phy[0] == u32::MAX {
+            let mut aligned = [0u32; 32];
+            core::ptr::copy_nonoverlapping(
+                PHY_INIT_DATA.as_ptr(),
+                aligned.as_mut_ptr().cast::<u8>(),
+                PHY_INIT_DATA.len(),
+            );
+            let e = sdk::spi_flash_erase_sector(0x3fc);
+            let w = sdk::spi_flash_write(0x3fc000, aligned.as_ptr(), PHY_INIT_DATA.len() as u32);
+            sdk::ets_printf(b"PHY_INIT e=%d w=%d\r\n\0".as_ptr(), e, w);
+        }
         if !sdk::system_partition_table_regist(PARTITIONS.as_ptr(), 6, 4) {
             sdk::system_restart();
         }
@@ -131,6 +156,10 @@ extern "C" fn ready() {
         sdk::sntp_init();
         sdk::ets_timer_setfn(addr_of_mut!(TIMER), tick, null_mut());
         sdk::ets_timer_arm_new(addr_of_mut!(TIMER), 25, true, true);
+        sdk::ets_printf(
+            b"Ready heap=%u\r\n\0".as_ptr(),
+            sdk::system_get_free_heap_size(),
+        );
     }
 }
 
@@ -227,7 +256,11 @@ unsafe fn poll() {
     if online {
         WIFI_JOIN_FAILED = false;
     }
-    let unix = sdk::sntp_get_current_timestamp();
+    let unix = if online {
+        sdk::sntp_get_current_timestamp()
+    } else {
+        0
+    };
     match (*addr_of_mut!(SESSION)).poll(now, online, unix) {
         Action::Wait | Action::TurnOff => {}
         Action::Fail(code) => finish(Err(code)),

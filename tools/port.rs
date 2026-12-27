@@ -20,7 +20,7 @@ fn open() -> Result<(String, File)> {
         anyhow::bail!("Expected exactly one CH340/341, found {}", devices.len())
     };
     let name = &device.port_name;
-    // This adapter rejects SetCommState. Preserve the driver's working 115200 baud configuration.
+    // This adapter rejects SetCommState. Preserve the driver's working baud rate (may be 19200).
     let port = OpenOptions::new()
         .read(true)
         .write(true)
@@ -30,7 +30,7 @@ fn open() -> Result<(String, File)> {
     let timeouts = COMMTIMEOUTS {
         ReadIntervalTimeout: 30,
         ReadTotalTimeoutConstant: 300,
-        WriteTotalTimeoutConstant: 1500,
+        WriteTotalTimeoutConstant: 3000,
         ..Default::default()
     };
     // SAFETY: the file owns the serial handle and timeouts lives through this synchronous call.

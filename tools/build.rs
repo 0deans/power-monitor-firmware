@@ -30,11 +30,39 @@ fn run(command: &mut Command) -> Result<()> {
 
 fn linker_script(output: &Path) -> Result<PathBuf> {
     let template = fs::read_to_string(format!("{SDK}/ld/eagle.app.v6.ld"))?;
+    let rom_addrs: String = fs::read_to_string(format!("{SDK}/ld/eagle.rom.addr.v6.ld"))?
+        .lines()
+        .filter(|line| !line.contains("ExceptionVector"))
+        .map(|line| format!("{line}\n"))
+        .collect();
     // eboot expects the first application segment at 0x1010 with two CRC metadata words.
     let script = template
         .replace("0x40210000", "0x40201010")
         .replace("0x5C000", "0x69FF0")
         .replace("ENTRY(call_user_start1)", "ENTRY(call_user_start)")
+        .replace("*(.UserEnter.text)", "KEEP(*(.UserEnter.text))")
+        .replace(
+            "*(.DebugExceptionVector.text)",
+            "KEEP(*(.DebugExceptionVector.text))",
+        )
+        .replace(
+            "*(.NMIExceptionVector.text)",
+            "KEEP(*(.NMIExceptionVector.text))",
+        )
+        .replace(
+            "*(.KernelExceptionVector.text)",
+            "KEEP(*(.KernelExceptionVector.text))",
+        )
+        .replace(
+            "*(.UserExceptionVector.text)",
+            "KEEP(*(.UserExceptionVector.text))",
+        )
+        .replace(
+            "*(.DoubleExceptionVector.text)",
+            "KEEP(*(.DoubleExceptionVector.text))",
+        )
+        .replace("*(.entry.text)", "KEEP(*(.entry.text))")
+        .replace("INCLUDE \"../ld/eagle.rom.addr.v6.ld\"", &rom_addrs)
         .replace(
             "_irom0_text_start = ABSOLUTE(.);",
             r#"_irom0_text_start = ABSOLUTE(.);
@@ -46,7 +74,11 @@ fn linker_script(output: &Path) -> Result<PathBuf> {
         *libc.a:(.literal .text .literal.* .text.*)"#,
         );
     ensure!(
-        script.contains("LONG(0) LONG(0)") && script.contains("0x40201010"),
+        script.contains("LONG(0) LONG(0)")
+            && script.contains("0x40201010")
+            && script.contains("KEEP(*(.UserExceptionVector.text))")
+            && script.contains("KEEP(*(.NMIExceptionVector.text))")
+            && !script.contains("PROVIDE ( _UserExceptionVector"),
         "Unexpected SDK linker layout"
     );
     let path = output.join("monitor.ld");
@@ -67,6 +99,16 @@ fn link(output: &Path) -> Result<PathBuf> {
             "user_init",
             "-u",
             "user_pre_init",
+            "-u",
+            "_DebugExceptionVector",
+            "-u",
+            "_NMIExceptionVector",
+            "-u",
+            "_KernelExceptionVector",
+            "-u",
+            "_UserExceptionVector",
+            "-u",
+            "_DoubleExceptionVector",
         ])
         .args([
             format!("-L{SDK}/lib"),

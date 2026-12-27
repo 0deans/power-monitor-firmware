@@ -108,14 +108,20 @@ pub(super) fn upload(port: &mut (impl Read + Write), data: &[u8]) -> Result<()> 
     let size = u32::try_from(data.len())?;
     ensure!((1..=1048576).contains(&size), "Invalid firmware size");
     let count = size.div_ceil(1024);
+    println!("Erasing flash and uploading {size} bytes ({count} blocks)...");
     command(port, 2, &words([erase_bytes(size), count, 1024, 0]), 0).context("Starting flash")?;
     for (index, chunk) in data.chunks(BLOCK).enumerate() {
         let mut block = words([1024, u32::try_from(index)?, 0, 0]);
         block.extend(chunk);
         block.resize(16 + BLOCK, 0xff);
         let checksum = block.iter().skip(16).fold(0xef, |sum, byte| sum ^ byte);
+        let number = index + 1;
         command(port, 3, &block, checksum)
-            .with_context(|| format!("Writing block {} of {count}", index + 1))?;
+            .with_context(|| format!("Writing block {number} of {count}"))?;
+        if number == 1 || number % 25 == 0 || number == count as usize {
+            let percent = (number * 100) / count as usize;
+            println!("Uploaded block {number}/{count} ({percent}%)");
+        }
     }
     println!("ESP8266 acknowledged {size} bytes");
     Ok(())

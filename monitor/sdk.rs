@@ -36,6 +36,10 @@ extern "C" {
     pub fn system_partition_table_regist(table: *const [u32; 3], count: u32, map: u32) -> bool;
     pub fn system_init_done_cb(cb: extern "C" fn());
     pub fn system_get_time() -> u32;
+    pub fn system_get_free_heap_size() -> u32;
+    pub fn spi_flash_read(src_addr: u32, des_addr: *mut u32, size: u32) -> i32;
+    pub fn spi_flash_erase_sector(sec: u32) -> i32;
+    pub fn spi_flash_write(des_addr: u32, src_addr: *const u32, size: u32) -> i32;
     pub fn system_restart();
     pub fn system_soft_wdt_feed();
     pub fn wifi_set_opmode_current(mode: u8) -> bool;
