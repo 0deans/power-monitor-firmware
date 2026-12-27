@@ -6,6 +6,10 @@ pub struct Status {
 impl Status {
     pub const NEW: Self = Self { matched: 0 };
 
+    pub fn started(&self) -> bool {
+        self.matched > 0
+    }
+
     pub fn read(&mut self, data: &[u8]) -> Option<bool> {
         const PREFIX: &[u8] = b"HTTP/1.1 204 ";
         for &byte in data {

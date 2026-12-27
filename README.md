@@ -41,13 +41,41 @@ Use a USB data cable and close serial terminals. The uploader expects one suppor
 | `cargo identify` | Reset the board and query the bootloader without writing flash |
 | `cargo flash` | Build the configured image, identify the chip, replace the running program and restart |
 
+## LED status and error codes
+
+The onboard blue LED (GPIO2, active-low) reports every connection state and the last failure category. Error codes repeat continuously between retry attempts (`150 ms ON / 200 ms OFF` per blink, followed by a `1800 ms` pause). Every error completes at least one full blink sequence (plus a `400 ms` gap) before the next attempt starts; a successful `HTTP 204` pulse preempts any error immediately.
+
+### Status patterns
+
+| Pattern | State | Timing |
+| --- | --- | --- |
+| Slow blink | Connecting to Wi-Fi | 500 ms ON / 500 ms OFF |
+| Double pulse | Wi-Fi connected, waiting for NTP clock sync | 100 ms ON, 150 ms OFF, 100 ms ON, 1650 ms OFF |
+| Rapid blink | Sending heartbeat (DNS, TCP, TLS, HTTP) | 50 ms ON / 50 ms OFF |
+| Single solid pulse | Heartbeat accepted (`HTTP 204`) | 300 ms ON, then OFF until next minute |
+| Steady OFF | Healthy and idle (waiting for next 60 s interval) | OFF |
+
+### Error blink codes
+
+| Blinks + pause | Error | Likely cause |
+| --- | --- | --- |
+| **1 blink** | Wi-Fi | Wrong password, 5 GHz/missing SSID, join failed, or Wi-Fi dropped mid-request |
+| **2 blinks** | DNS | Could not resolve the Worker hostname |
+| **3 blinks** | TCP | Port 443 unreachable, connection refused/reset, or socket write error |
+| **4 blinks** | TLS | Handshake failed, untrusted certificate, hostname mismatch, RNG error, or invalid clock |
+| **5 blinks** | HTTP | Non-204 response (`401` wrong token, `503` missing Worker secrets, `404`/`405`) or malformed/truncated HTTP response |
+| **6 blinks** | Timeout | Request exceeded 20 s or closed before an HTTP response arrived |
+
+The serial console (115200 baud) also prints `Heartbeat OK (204)` or `Heartbeat failed: <category>` on every attempt.
+
 ## How it works
 
 The application, SDK bindings, builder and serial uploader are written in Rust. The device uses a pinned Xtensa Rust compiler and native libraries. [Espressif NONOS SDK](https://github.com/espressif/ESP8266_NONOS_SDK/tree/8e1386548cdca53f24e4758b5fc8494791ee060b) provides Wi-Fi, lwIP and SNTP. The build uses only the prebuilt BearSSL library and eboot bootloader from the [ESP8266 3.1.2 release](https://github.com/esp8266/Arduino/releases/tag/3.1.2). Only the Xtensa linker is extracted from the GCC archive.
 
 - `monitor/device.rs` manages GPIO2, Wi-Fi and SDK callbacks. `monitor/sdk.rs` declares the native interfaces.
+- `monitor/led.rs` maps runtime states and `ErrorCode` categories to non-blocking LED blink patterns.
 - `monitor/session.rs` and `monitor/schedule.rs` handle reconnects, timeouts and retries. Successful attempts target 60 seconds between starts. Failures target 10 seconds with at least one second of delay after an attempt.
-- `monitor/tls.rs` waits for a usable clock through the session state machine and uses TLS 1.2 with certificate and hostname checks. `monitor/protocol.rs` checks the HTTP response. An empty authenticated `POST /heartbeat` returning HTTP 204 triggers a short LED pulse.
+- `monitor/tls.rs` waits for a usable clock through the session state machine and uses TLS 1.2 with certificate and hostname checks. `monitor/protocol.rs` checks the HTTP response. An empty authenticated `POST /heartbeat` returning HTTP 204 triggers a 300 ms solid LED pulse.
 - `tools/` contains configuration, cross-compilation, image validation and the serial bootloader protocol.
 
 The foreign structure layouts depend on the pinned SDK and BearSSL headers. Recheck field offsets, sizes and callback signatures before upgrading. The selected roots in `monitor/roots.pem` come from the Mozilla bundle distributed with Node.js 26.8.1. Review trust roots when the Worker certificate chain changes, then rebuild and test on hardware.

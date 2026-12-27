@@ -1,3 +1,4 @@
+use crate::led::ErrorCode;
 use crate::sdk;
 use core::ptr::{addr_of_mut, copy_nonoverlapping};
 
@@ -134,7 +135,8 @@ pub unsafe fn start(now: u32) -> bool {
 pub enum Step {
     Progress,
     Wait,
-    Complete(bool),
+    Complete,
+    Failed(ErrorCode),
 }
 
 pub struct Exchange {
@@ -151,13 +153,17 @@ impl Exchange {
         status: crate::protocol::Status::NEW,
     };
 
+    pub fn has_response(&self) -> bool {
+        self.sent && self.status.started()
+    }
+
     // SAFETY: each engine buffer remains valid until its matching acknowledgement.
     pub unsafe fn advance(&mut self, pcb: sdk::Pcb) -> Step {
         let c = addr_of_mut!(CLIENT).cast::<Client>();
         let state = br_ssl_engine_current_state(c);
         let mut len = 0;
         if state & CLOSED != 0 {
-            return Step::Complete(false);
+            return Step::Failed(ErrorCode::Tls);
         }
         if state & SEND_RECORD != 0 {
             let record = br_ssl_engine_sendrec_buf(c, &mut len);
@@ -165,22 +171,26 @@ impl Exchange {
             match sdk::tcp_write(pcb, record, chunk, 1) {
                 -1 => return Step::Wait,
                 0 => br_ssl_engine_sendrec_ack(c, chunk as usize),
-                _ => return Step::Complete(false),
+                _ => return Step::Failed(ErrorCode::Tcp),
             }
             if sdk::tcp_output(pcb) != 0 {
-                return Step::Complete(false);
+                return Step::Failed(ErrorCode::Tcp);
             }
         } else if state & RECEIVE_APPLICATION != 0 {
             let data = br_ssl_engine_recvapp_buf(c, &mut len);
             let outcome = self.status.read(core::slice::from_raw_parts(data, len));
             br_ssl_engine_recvapp_ack(c, len);
             if let Some(ok) = outcome {
-                return Step::Complete(ok && self.sent);
+                return if ok && self.sent {
+                    Step::Complete
+                } else {
+                    Step::Failed(ErrorCode::Http)
+                };
             }
         } else if !self.sent && state & SEND_APPLICATION != 0 {
             let dest = br_ssl_engine_sendapp_buf(c, &mut len);
             if len < REQUEST.len() {
-                return Step::Complete(false);
+                return Step::Failed(ErrorCode::Tls);
             }
             copy_nonoverlapping(REQUEST.as_ptr(), dest, REQUEST.len());
             br_ssl_engine_sendapp_ack(c, REQUEST.len());
@@ -190,7 +200,7 @@ impl Exchange {
             let dest = br_ssl_engine_recvrec_buf(c, &mut len);
             let count = sdk::pbuf_copy_partial(self.incoming, dest, len as u16, self.offset);
             if count == 0 {
-                return Step::Complete(false);
+                return Step::Failed(ErrorCode::Tcp);
             }
             self.offset += count;
             if self.offset == (*self.incoming).total {

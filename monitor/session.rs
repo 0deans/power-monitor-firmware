@@ -1,3 +1,4 @@
+use crate::led::ErrorCode;
 use crate::protocol::elapsed_ms;
 use crate::schedule::next_attempt_ms;
 
@@ -14,7 +15,7 @@ pub enum Phase {
     Connecting,
     Handshake,
     Streaming,
-    Failed,
+    Failed(ErrorCode),
     Pulse,
 }
 
@@ -26,7 +27,7 @@ pub enum Action {
     Connect,
     StartTls,
     Transfer,
-    Fail,
+    Fail(ErrorCode),
     TurnOff,
 }
 
@@ -36,6 +37,7 @@ pub struct Session {
     started_us: u32,
     last_join_us: u32,
     delay_ms: u32,
+    last_error: Option<ErrorCode>,
 }
 
 impl Session {
@@ -45,7 +47,16 @@ impl Session {
         started_us: 0,
         last_join_us: 0,
         delay_ms: 0,
+        last_error: None,
     };
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn last_error(&self) -> Option<ErrorCode> {
+        self.last_error
+    }
 
     pub fn joining(&mut self, now: u32) {
         self.last_join_us = now;
@@ -58,7 +69,7 @@ impl Session {
         self.phase = if valid {
             Phase::Resolved
         } else {
-            Phase::Failed
+            Phase::Failed(ErrorCode::Dns)
         };
         valid
     }
@@ -68,19 +79,29 @@ impl Session {
             self.phase = if success {
                 Phase::Handshake
             } else {
-                Phase::Failed
+                Phase::Failed(ErrorCode::Tcp)
             };
         }
     }
 
-    pub fn failed(&mut self) {
-        self.phase = Phase::Failed;
+    pub fn failed(&mut self, code: ErrorCode) {
+        self.phase = Phase::Failed(code);
     }
 
-    pub fn finish(&mut self, now: u32, success: bool) {
+    pub fn finish(&mut self, now: u32, outcome: Result<(), ErrorCode>) {
+        let success = outcome.is_ok();
         self.delay_ms = next_attempt_ms(success, elapsed_ms(self.started_us, now));
         self.started_us = now;
-        self.phase = if success { Phase::Pulse } else { Phase::Idle };
+        match outcome {
+            Ok(()) => {
+                self.last_error = None;
+                self.phase = Phase::Pulse;
+            }
+            Err(code) => {
+                self.last_error = Some(code);
+                self.phase = Phase::Idle;
+            }
+        }
     }
 
     pub fn poll(&mut self, now: u32, online: bool, unix: u32) -> Action {
@@ -105,14 +126,15 @@ impl Session {
                 self.phase = Phase::Dns;
                 Action::Lookup(self.generation)
             }
-            _ if !online || elapsed >= CONNECT_TIMEOUT_MS => Action::Fail,
-            Phase::Failed => Action::Fail,
+            Phase::Failed(code) => Action::Fail(code),
+            _ if !online => Action::Fail(ErrorCode::Wifi),
+            _ if elapsed >= CONNECT_TIMEOUT_MS => Action::Fail(ErrorCode::Timeout),
             Phase::Dns | Phase::Connecting => Action::Wait,
             Phase::Resolved => {
                 self.phase = Phase::Connecting;
                 Action::Connect
             }
-            Phase::Handshake if unix < MIN_UNIX_TIME => Action::Fail,
+            Phase::Handshake if unix < MIN_UNIX_TIME => Action::Fail(ErrorCode::Tls),
             Phase::Handshake => {
                 self.phase = Phase::Streaming;
                 Action::StartTls
@@ -145,7 +167,8 @@ mod tests {
             state.poll(32_500_000, true, MIN_UNIX_TIME),
             Action::Transfer
         );
-        state.finish(33_000_000, true);
+        state.finish(33_000_000, Ok(()));
+        assert_eq!(state.last_error(), None);
         assert_eq!(state.poll(33_090_000, true, MIN_UNIX_TIME), Action::TurnOff);
         assert_eq!(state.poll(91_999_999, true, MIN_UNIX_TIME), Action::Wait);
         assert_eq!(
@@ -158,24 +181,43 @@ mod tests {
     fn ignores_late_dns_after_timeout_and_retry() {
         let mut s = Session::NEW;
         assert_eq!(s.poll(0, true, MIN_UNIX_TIME), Action::Lookup(1));
-        assert_eq!(s.poll(20_000_000, true, MIN_UNIX_TIME), Action::Fail);
-        s.finish(20_000_000, false);
+        assert_eq!(
+            s.poll(20_000_000, true, MIN_UNIX_TIME),
+            Action::Fail(ErrorCode::Timeout)
+        );
+        s.finish(20_000_000, Err(ErrorCode::Timeout));
+        assert_eq!(s.last_error(), Some(ErrorCode::Timeout));
         assert_eq!(s.poll(21_000_000, true, MIN_UNIX_TIME), Action::Lookup(2));
         assert!(!s.resolved(1, true));
         assert_eq!(s.poll(21_100_000, true, MIN_UNIX_TIME), Action::Wait);
         assert!(!s.resolved(2, false));
-        assert_eq!(s.poll(21_200_000, true, MIN_UNIX_TIME), Action::Fail);
+        assert_eq!(
+            s.poll(21_200_000, true, MIN_UNIX_TIME),
+            Action::Fail(ErrorCode::Dns)
+        );
     }
 
     #[test]
     fn lost_wifi_or_invalid_clock_stops_handshake() {
-        for (online, time) in [(false, MIN_UNIX_TIME), (true, 0)] {
+        for (online, time, expected) in [
+            (false, MIN_UNIX_TIME, ErrorCode::Wifi),
+            (true, 0, ErrorCode::Tls),
+        ] {
             let mut s = Session::NEW;
             s.poll(0, true, MIN_UNIX_TIME);
             s.resolved(1, true);
             s.poll(25_000, true, MIN_UNIX_TIME);
             s.connected(true);
-            assert_eq!(s.poll(50_000, online, time), Action::Fail);
+            assert_eq!(s.poll(50_000, online, time), Action::Fail(expected));
         }
+    }
+
+    #[test]
+    fn success_clears_previous_error() {
+        let mut s = Session::NEW;
+        s.finish(0, Err(ErrorCode::Http));
+        assert_eq!(s.last_error(), Some(ErrorCode::Http));
+        s.finish(10_000_000, Ok(()));
+        assert_eq!(s.last_error(), None);
     }
 }

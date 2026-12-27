@@ -1,4 +1,5 @@
 #![no_std]
+mod led;
 mod protocol;
 mod schedule;
 mod sdk;
@@ -8,8 +9,9 @@ use core::{
     ffi::c_void,
     ptr::{addr_of_mut, null_mut, write_volatile},
 };
+use led::{ErrorCode, LedState};
 use sdk::{Pbuf, Pcb, Timer};
-use session::{Action, Session};
+use session::{Action, Phase, Session};
 
 const PARTITIONS: [[u32; 3]; 6] = [
     [1, 0, 4096],
@@ -41,6 +43,8 @@ static mut TIMER: Timer = Timer::NEW;
 static mut PCB: Pcb = null_mut();
 static mut IP: u32 = 0;
 static mut SESSION: Session = Session::NEW;
+static mut LED: led::Controller = led::Controller::NEW;
+static mut WIFI_JOIN_FAILED: bool = false;
 static mut RX: tls::Exchange = tls::Exchange::NEW;
 static mut EOF: bool = false;
 fn led(on: bool) {
@@ -54,6 +58,34 @@ fn led(on: bool) {
             },
             4,
         );
+    }
+}
+
+fn error_message(code: ErrorCode) -> *const u8 {
+    match code {
+        ErrorCode::Wifi => b"Heartbeat failed: Wi-Fi\r\n\0".as_ptr(),
+        ErrorCode::Dns => b"Heartbeat failed: DNS\r\n\0".as_ptr(),
+        ErrorCode::Tcp => b"Heartbeat failed: TCP\r\n\0".as_ptr(),
+        ErrorCode::Tls => b"Heartbeat failed: TLS\r\n\0".as_ptr(),
+        ErrorCode::Http => b"Heartbeat failed: HTTP\r\n\0".as_ptr(),
+        ErrorCode::Timeout => b"Heartbeat failed: Timeout\r\n\0".as_ptr(),
+    }
+}
+
+fn led_target(session: &Session, online: bool, wifi_error: bool, unix: u32) -> LedState {
+    match session.phase() {
+        Phase::Pulse => LedState::Success,
+        Phase::Dns | Phase::Resolved | Phase::Connecting | Phase::Handshake | Phase::Streaming => {
+            LedState::Sending
+        }
+        Phase::Failed(code) => LedState::Error(code),
+        Phase::Idle if wifi_error => LedState::Error(ErrorCode::Wifi),
+        Phase::Idle if !online => LedState::WifiConnecting,
+        Phase::Idle if unix < session::MIN_UNIX_TIME => LedState::ClockSync,
+        Phase::Idle => match session.last_error() {
+            Some(code) => LedState::Error(code),
+            None => LedState::Idle,
+        },
     }
 }
 
@@ -76,7 +108,9 @@ unsafe fn join() -> bool {
     );
     (*addr_of_mut!(SESSION)).joining(sdk::system_get_time());
     sdk::wifi_station_disconnect();
-    sdk::wifi_station_set_config_current(&mut station) && sdk::wifi_station_connect()
+    let started = sdk::wifi_station_set_config_current(&mut station) && sdk::wifi_station_connect();
+    WIFI_JOIN_FAILED = !started;
+    started
 }
 
 extern "C" fn ready() {
@@ -121,7 +155,7 @@ extern "C" fn failed(_: *mut c_void, _: i32) {
     // SAFETY: lwIP has freed the PCB before invoking this callback.
     unsafe {
         PCB = null_mut();
-        (*addr_of_mut!(SESSION)).failed();
+        (*addr_of_mut!(SESSION)).failed(ErrorCode::Tcp);
     }
 }
 extern "C" fn receive(_: *mut c_void, pcb: Pcb, p: *mut Pbuf, error: i32) -> i32 {
@@ -133,7 +167,7 @@ extern "C" fn receive(_: *mut c_void, pcb: Pcb, p: *mut Pbuf, error: i32) -> i32
         }
         if pcb != PCB || error != 0 {
             sdk::pbuf_free(p);
-            (*addr_of_mut!(SESSION)).failed();
+            (*addr_of_mut!(SESSION)).failed(ErrorCode::Tcp);
             return 0;
         }
         if RX.incoming.is_null() {
@@ -142,13 +176,14 @@ extern "C" fn receive(_: *mut c_void, pcb: Pcb, p: *mut Pbuf, error: i32) -> i32
             sdk::pbuf_cat(RX.incoming, p);
         } else {
             sdk::pbuf_free(p);
-            (*addr_of_mut!(SESSION)).failed();
+            (*addr_of_mut!(SESSION)).failed(ErrorCode::Tcp);
         }
     }
     0
 }
 
-unsafe fn finish(success: bool) {
+unsafe fn finish(outcome: Result<(), ErrorCode>) {
+    let success = outcome.is_ok();
     if !PCB.is_null() {
         sdk::tcp_err(PCB, None);
         sdk::tcp_recv(PCB, None);
@@ -163,11 +198,10 @@ unsafe fn finish(success: bool) {
     RX = tls::Exchange::NEW;
     EOF = false;
     let now = sdk::system_get_time();
-    (*addr_of_mut!(SESSION)).finish(now, success);
-    if success {
-        led(true);
-    } else {
-        sdk::ets_printf(b"Heartbeat failed\r\n\0".as_ptr());
+    (*addr_of_mut!(SESSION)).finish(now, outcome);
+    match outcome {
+        Ok(()) => sdk::ets_printf(b"Heartbeat OK (204)\r\n\0".as_ptr()),
+        Err(code) => sdk::ets_printf(error_message(code)),
     }
 }
 
@@ -182,18 +216,21 @@ unsafe fn begin(generation: usize) {
             (*addr_of_mut!(SESSION)).resolved(generation, true);
         }
         -5 => {}
-        _ => finish(false),
+        _ => finish(Err(ErrorCode::Dns)),
     }
 }
 
 unsafe fn poll() {
     let now = sdk::system_get_time();
-    let online = sdk::wifi_station_get_connect_status() == 5;
+    let wifi_status = sdk::wifi_station_get_connect_status();
+    let online = wifi_status == 5;
+    if online {
+        WIFI_JOIN_FAILED = false;
+    }
     let unix = sdk::sntp_get_current_timestamp();
     match (*addr_of_mut!(SESSION)).poll(now, online, unix) {
-        Action::Wait => {}
-        Action::Fail => finish(false),
-        Action::TurnOff => led(false),
+        Action::Wait | Action::TurnOff => {}
+        Action::Fail(code) => finish(Err(code)),
         Action::Lookup(generation) => begin(generation),
         Action::Join => {
             if !join() {
@@ -203,19 +240,19 @@ unsafe fn poll() {
         Action::Connect => {
             PCB = sdk::tcp_new();
             if PCB.is_null() {
-                finish(false);
+                finish(Err(ErrorCode::Tcp));
                 return;
             }
 
             sdk::tcp_err(PCB, Some(failed));
             sdk::tcp_recv(PCB, Some(receive));
             if sdk::tcp_connect(PCB, addr_of_mut!(IP), 443, connected) != 0 {
-                finish(false);
+                finish(Err(ErrorCode::Tcp));
             }
         }
         Action::StartTls => {
             if !tls::start(unix) {
-                finish(false);
+                finish(Err(ErrorCode::Tls));
             }
         }
         Action::Transfer => {
@@ -224,18 +261,30 @@ unsafe fn poll() {
                     tls::Step::Progress => {}
                     tls::Step::Wait => {
                         if EOF && RX.incoming.is_null() {
-                            finish(false);
+                            let code = if RX.has_response() {
+                                ErrorCode::Http
+                            } else {
+                                ErrorCode::Timeout
+                            };
+                            finish(Err(code));
                         }
                         break;
                     }
-                    tls::Step::Complete(ok) => {
-                        finish(ok);
+                    tls::Step::Complete => {
+                        finish(Ok(()));
+                        break;
+                    }
+                    tls::Step::Failed(code) => {
+                        finish(Err(code));
                         break;
                     }
                 }
             }
         }
     }
+    let wifi_error = WIFI_JOIN_FAILED || matches!(wifi_status, 2 | 3 | 4);
+    let target = led_target(&*addr_of_mut!(SESSION), online, wifi_error, unix);
+    led((*addr_of_mut!(LED)).update(sdk::system_get_time(), target));
 }
 
 extern "C" fn tick(_: *mut c_void) {
